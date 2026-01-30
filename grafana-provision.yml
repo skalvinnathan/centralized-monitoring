@@ -1,0 +1,104 @@
+name: Grafana Provisioning (Multi-Cluster)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run in dry-run mode (no changes applied)"
+        type: boolean
+        default: true
+      central_folder:
+        description: "Folder name to place the central overview dashboard (empty for root)"
+        type: string
+        default: "Central"
+      config_path:
+        description: "Path to configuration YAML"
+        type: string
+        default: "config/clusters.yaml"
+  push:
+    paths:
+      - "scripts/**"
+      - "config/clusters.yaml"
+      - ".github/workflows/grafana-provision.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    name: Provision centralized Grafana
+    runs-on: ubuntu-latest
+
+    env:
+      # Grafana connection (set these as GitHub Secrets in the repository)
+      GRAFANA_URL: ${{ secrets.GRAFANA_URL }}
+      GRAFANA_USERNAME: ${{ secrets.GRAFANA_USERNAME }}
+      GRAFANA_PASSWORD: ${{ secrets.GRAFANA_PASSWORD }}
+      GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
+
+      # Optional cluster-specific tokens referenced by config via ${VAR} expansion
+      # Example usage in config: token: "${APAC_PROM_TOKEN}"
+      APAC_PROM_TOKEN: ${{ secrets.APAC_PROM_TOKEN }}
+      EMEA_PROM_TOKEN: ${{ secrets.EMEA_PROM_TOKEN }}
+      AMER_PROM_TOKEN: ${{ secrets.AMER_PROM_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests pyyaml
+
+      - name: Validate configuration exists
+        run: |
+          if [ ! -f "${{ inputs.config_path }}" ]; then
+            echo "Config file not found: ${{ inputs.config_path }}"
+            exit 1
+          fi
+          echo "Using config: ${{ inputs.config_path }}"
+          python - <<'PY'
+          import os, yaml
+          path = os.environ.get("CFG_PATH")
+          with open(path, "r", encoding="utf-8") as f:
+              data = yaml.safe_load(f) or {}
+          print("Clusters defined:", len(data.get("clusters", [])))
+          PY
+        env:
+          CFG_PATH: ${{ inputs.config_path }}
+
+      - name: Run provisioning
+        run: |
+          set -e
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            DRY="--dry-run"
+            echo "Running in dry-run mode (no changes will be applied)"
+          else
+            DRY=""
+            echo "Running in LIVE mode (changes will be applied)"
+          fi
+
+          CENTRAL_FOLDER="${{ inputs.central_folder }}"
+          if [ -z "$CENTRAL_FOLDER" ]; then
+            echo "Central folder is empty; the central overview dashboard will be placed at root"
+          else
+            echo "Central folder: $CENTRAL_FOLDER"
+          fi
+
+          python scripts/provision_grafana.py \
+            --config "${{ inputs.config_path }}" \
+            $DRY \
+            --central-folder "$CENTRAL_FOLDER"
+
+      - name: Upload state artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grafana-provision-state
+          path: state/state.json

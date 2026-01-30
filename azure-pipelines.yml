@@ -1,0 +1,175 @@
+# Azure DevOps Pipeline for Grafana Provisioning (Multi-Cluster)
+
+trigger:
+  branches:
+    include:
+    - main
+    - master
+  paths:
+    include:
+    - scripts/*
+    - config/clusters.yaml
+    - azure-pipelines.yml
+
+# Manual trigger with parameters
+parameters:
+- name: dry_run
+  displayName: 'Run in dry-run mode (no changes applied)'
+  type: boolean
+  default: true
+
+- name: central_folder
+  displayName: 'Folder name for central overview dashboard'
+  type: string
+  default: 'Global Monitoring'
+
+- name: config_path
+  displayName: 'Path to configuration YAML'
+  type: string
+  default: 'config/clusters.yaml'
+
+variables:
+  # Reference Variable Group from Library
+  # Create this in Pipelines -> Library -> Variable groups
+  - group: 'grafana-secrets'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+jobs:
+- job: ProvisionGrafana
+  displayName: 'Provision centralized Grafana'
+
+  steps:
+  - checkout: self
+    displayName: 'Checkout repository'
+    clean: true
+
+  - task: UsePythonVersion@0
+    displayName: 'Setup Python 3.11'
+    inputs:
+      versionSpec: '3.11'
+      addToPath: true
+
+  - script: |
+      python -m pip install --upgrade pip
+      python -m pip install requests pyyaml
+    displayName: 'Install Python dependencies'
+
+  - bash: |
+      set -e
+
+      CONFIG_PATH="${{ parameters.config_path }}"
+
+      if [ ! -f "$CONFIG_PATH" ]; then
+        echo "##vso[task.logissue type=error]Config file not found: $CONFIG_PATH"
+        exit 1
+      fi
+
+      echo "Using config: $CONFIG_PATH"
+
+      python - <<'PY'
+      import os, yaml
+      path = os.environ.get("CONFIG_PATH")
+      with open(path, "r", encoding="utf-8") as f:
+          data = yaml.safe_load(f) or {}
+      cluster_count = len(data.get("clusters", []))
+      print(f"Clusters defined: {cluster_count}")
+      print(f"##vso[task.setvariable variable=CLUSTER_COUNT]{cluster_count}")
+      PY
+    displayName: 'Validate configuration file'
+    env:
+      CONFIG_PATH: ${{ parameters.config_path }}
+
+  - bash: |
+      set -e
+
+      # Determine dry-run mode
+      if [ "${{ parameters.dry_run }}" = "True" ]; then
+        DRY_RUN_FLAG="--dry-run"
+        echo "##[section]Running in DRY-RUN mode (no changes will be applied)"
+      else
+        DRY_RUN_FLAG=""
+        echo "##[warning]Running in LIVE mode (changes will be applied to Grafana)"
+      fi
+
+      # Handle central folder
+      CENTRAL_FOLDER="${{ parameters.central_folder }}"
+      if [ -z "$CENTRAL_FOLDER" ]; then
+        echo "Central folder is empty; dashboard will be placed at Grafana root"
+        FOLDER_FLAG=""
+      else
+        echo "Central folder: $CENTRAL_FOLDER"
+        FOLDER_FLAG="--central-folder"
+      fi
+
+      # Run provisioning script
+      echo "##[section]Executing Grafana provisioning..."
+      if [ -n "$CENTRAL_FOLDER" ]; then
+        python scripts/provision_grafana.py \
+          --config "${{ parameters.config_path }}" \
+          $DRY_RUN_FLAG \
+          --central-folder "$CENTRAL_FOLDER"
+      else
+        python scripts/provision_grafana.py \
+          --config "${{ parameters.config_path }}" \
+          $DRY_RUN_FLAG
+      fi
+
+      EXIT_CODE=$?
+      if [ $EXIT_CODE -eq 0 ]; then
+        echo "##[section]Provisioning completed successfully"
+      else
+        echo "##vso[task.logissue type=error]Provisioning failed with exit code: $EXIT_CODE"
+        exit $EXIT_CODE
+      fi
+    displayName: 'Run Grafana provisioning'
+    env:
+      GRAFANA_URL: $(GRAFANA_URL)
+      GRAFANA_USERNAME: $(GRAFANA_USERNAME)
+      GRAFANA_PASSWORD: $(GRAFANA_PASSWORD)
+      GRAFANA_TOKEN: $(GRAFANA_TOKEN)
+      APAC_PROM_TOKEN: $(APAC_PROM_TOKEN)
+      EMEA_PROM_TOKEN: $(EMEA_PROM_TOKEN)
+      AMER_PROM_TOKEN: $(AMER_PROM_TOKEN)
+
+  - task: PublishBuildArtifacts@1
+    displayName: 'Upload provisioning state'
+    condition: always()
+    inputs:
+      PathtoPublish: 'state/state.json'
+      ArtifactName: 'grafana-provision-state'
+      publishLocation: 'Container'
+    continueOnError: true
+
+  - bash: |
+      if [ -f "state/state.json" ]; then
+        echo "##[section]Provisioning State Summary"
+        python - <<'PY'
+      import json
+      try:
+          with open("state/state.json", "r") as f:
+              state = json.load(f)
+
+          print("\n=== Provisioned Resources ===")
+          if "clusters" in state:
+              for cluster_name, cluster_data in state["clusters"].items():
+                  print(f"\n📦 Cluster: {cluster_name}")
+                  if "datasources" in cluster_data:
+                      print(f"  Datasources: {len(cluster_data['datasources'])}")
+                      for ds_type, ds_name in cluster_data["datasources"].items():
+                          print(f"    - {ds_type}: {ds_name}")
+                  if "dashboards" in cluster_data:
+                      print(f"  Dashboards: {len(cluster_data['dashboards'])}")
+                      for dash_id, dash_info in cluster_data["dashboards"].items():
+                          print(f"    - {dash_info.get('title', dash_id)}")
+                          print(f"      URL: {dash_info.get('url', 'N/A')}")
+
+          if "central_dashboard_url" in state:
+              print(f"\n🎯 Central Dashboard: {state['central_dashboard_url']}")
+      except Exception as e:
+          print(f"Could not parse state file: {e}")
+      PY
+      fi
+    displayName: 'Display provisioning summary'
+    condition: always()
