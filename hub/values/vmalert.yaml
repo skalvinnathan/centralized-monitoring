@@ -1,0 +1,53 @@
+# vmalert (metric rules) and the chart's bundled Alertmanager (routing for metric AND log alerts).
+# Chart victoria-metrics-alert 0.55.0 (app v1.158.0; Alertmanager v0.35.0), release `vmalert`, namespace `observability`.
+#
+# ConfigMaps made by bin/hub-up.sh from the repo (never edited by hand in the cluster):
+#   vmalert-rules        one key per file in alerts/metrics/*.yml
+#   alertmanager-config  key alertmanager.yaml = alerts/alertmanager.yml
+# Secret `alertmanager-secrets` (webhook URLs, SMTP password, ...) is mounted at /etc/alertmanager/secrets/.
+server:
+  fullnameOverride: vmalert                  # Service vmalert.observability.svc:8880
+  configMap: vmalert-rules
+  datasource:
+    url: http://victoriametrics.observability.svc:8428
+  remoteRead:
+    url: http://victoriametrics.observability.svc:8428   # restores alert state after a restart
+  remoteWrite:
+    url: http://victoriametrics.observability.svc:8428   # recording rules and ALERTS / ALERTS_FOR_STATE series
+  notifier:
+    alertmanager:
+      url: http://alertmanager.observability.svc:9093
+  extraArgs:
+    envflag.enable: true
+    envflag.prefix: VM_
+    loggerFormat: json
+    rule:
+      - /config/*.yml                        # bin/hub-up.sh always puts at least one .yml key in the ConfigMap
+    configCheckInterval: 60s                 # picks up ConfigMap changes without a restart
+    evaluationInterval: 1m
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+
+alertmanager:
+  enabled: true
+  fullnameOverride: alertmanager             # Service alertmanager.observability.svc:9093
+  mode: statefulSet                          # keeps the silences PVC across `helm uninstall`
+  replicaCount: 1
+  configMap: alertmanager-config             # key alertmanager.yaml
+  retention: 120h
+  persistentVolume:
+    enabled: true
+    size: 1Gi                                # silences and notification log
+  extraVolumes:
+    - name: alertmanager-secrets
+      secret:
+        secretName: alertmanager-secrets
+        optional: true
+  extraVolumeMounts:
+    - name: alertmanager-secrets
+      mountPath: /etc/alertmanager/secrets
+      readOnly: true
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 512Mi }

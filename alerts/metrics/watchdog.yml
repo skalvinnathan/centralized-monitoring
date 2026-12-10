@@ -1,0 +1,13 @@
+# Always-firing rule. Alertmanager routes it to the dead-man's switch (see ../alertmanager.yml).
+groups:
+  - name: watchdog
+    interval: 30s
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Metric alert path is alive (vmalert -> Alertmanager)"
+          description: "This alert always fires. If Healthchecks stops receiving its ping, vmalert, Alertmanager or the hub is down."
+          runbook: "docs/runbooks.md#watchdog"

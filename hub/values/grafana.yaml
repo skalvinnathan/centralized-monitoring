@@ -1,0 +1,170 @@
+# Grafana OSS, the hub UI.
+# Chart grafana 14.8.0 (app 13.4.0) from https://grafana-community.github.io/helm-charts, release `grafana`, namespace `observability`.
+# bin/hub-up.sh adds from hub/hub.env: ingress host / class / ClusterIssuer, root_url, PVC size and StorageClass,
+# and the plugin download switch. Keycloak login: hub/values/grafana-keycloak.yaml (GRAFANA_KEYCLOAK=true).
+fullnameOverride: grafana                    # Service grafana.observability.svc:80
+replicas: 1                                  # SQLite on a PVC; more replicas need an external database
+deploymentStrategy:
+  type: Recreate                             # the PVC is ReadWriteOnce
+testFramework:
+  enabled: false
+rbac:
+  namespaced: true                           # the dashboard sidecar only reads ConfigMaps in observability
+
+# Admin login from Secret `grafana-admin` (keys admin-user, admin-password), created by bin/hub-up.sh.
+admin:
+  existingSecret: grafana-admin
+  userKey: admin-user
+  passwordKey: admin-password
+
+persistence:
+  enabled: true
+  type: pvc
+  size: 10Gi                                 # overridden by GRAFANA_STORAGE_SIZE in hub/hub.env
+  annotations:
+    helm.sh/resource-policy: keep            # users and preferences survive `helm uninstall`
+
+ingress:
+  enabled: true
+  pathType: Prefix
+  path: /
+
+grafana.ini:
+  analytics:
+    reporting_enabled: false
+    check_for_updates: false
+    check_for_plugin_updates: false
+  users:
+    allow_sign_up: false
+  auth:
+    disable_login_form: false
+  auth.anonymous:
+    enabled: false
+  security:
+    cookie_secure: true
+    disable_gravatar: true
+  # Drilldown apps (Logs, Metrics, Traces) are "preinstalled" plugins: Grafana downloads them from grafana.com
+  # at startup, in the background. With no internet egress set GRAFANA_PLUGINS_OFFLINE=true in hub/hub.env
+  # (bin/hub-up.sh then sets preinstall_disabled), and the Drilldown apps are not available.
+  plugins:
+    preinstall_auto_update: false
+  feature_toggles: {}
+
+# Dashboards: ConfigMaps labelled grafana_dashboard="1" in namespace observability (made by bin/hub-up.sh, one per
+# JSON file under dashboards/). Annotation grafana_folder=<directory name> puts each one in that Grafana folder.
+sidecar:
+  dashboards:
+    enabled: true
+    label: grafana_dashboard
+    labelValue: "1"
+    searchNamespace: observability
+    resource: configmap
+    folderAnnotation: grafana_folder
+    provider:
+      name: repo-dashboards
+      foldersFromFilesStructure: true
+      allowUiUpdates: false                  # the repo is the source of truth; save changes as JSON in dashboards/
+      disableDelete: false
+
+# Datasources. UIDs are fixed by docs/interfaces.md: vm, loki, tempo, alertmanager.
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    deleteDatasources: []
+    datasources:
+      - name: VictoriaMetrics
+        uid: vm
+        type: prometheus                     # VictoriaMetrics speaks PromQL; community dashboards work unchanged
+        access: proxy
+        url: http://victoriametrics.observability.svc:8428
+        isDefault: true
+        editable: false
+        jsonData:
+          httpMethod: POST
+          timeInterval: 60s                  # spoke scrape interval
+          prometheusType: Prometheus
+          # No exemplars: VictoriaMetrics does not store them.
+
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://loki.observability.svc:3100
+        editable: false
+        jsonData:
+          maxLines: 1000
+          timeout: 300
+          derivedFields:
+            # trace_id kept as structured metadata (OTLP logs, or Alloy extracting it) -> open the trace in Tempo.
+            - name: trace_id
+              matcherType: label
+              matcherRegex: trace_id
+              datasourceUid: tempo
+              url: "$${__value.raw}"
+              urlDisplayLabel: Open trace
+            # trace_id written in the log line itself (trace_id=..., "traceId":"...", traceID: ...).
+            - name: TraceID
+              matcherType: regex
+              matcherRegex: '(?i)trace_?id["'':= ]+([0-9a-f]{16,32})'
+              datasourceUid: tempo
+              url: "$${__value.raw}"
+              urlDisplayLabel: Open trace
+
+      - name: Tempo
+        uid: tempo
+        type: tempo
+        access: proxy
+        url: http://tempo.observability.svc:3200
+        editable: false
+        jsonData:
+          streamingEnabled:
+            search: true
+          nodeGraph:
+            enabled: true
+          serviceMap:
+            datasourceUid: vm                # traces_service_graph_* from Tempo's metrics-generator
+          search:
+            hide: false
+          traceQuery:
+            timeShiftEnabled: true
+            spanStartTimeShift: "-30m"
+            spanEndTimeShift: "30m"
+          tracesToLogsV2:
+            datasourceUid: loki
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            filterByTraceID: true
+            filterBySpanID: false
+            tags:
+              - key: k8s.cluster.name
+                value: cluster
+              - key: k8s.namespace.name
+                value: namespace
+          tracesToMetrics:
+            datasourceUid: vm
+            spanStartTimeShift: "-5m"
+            spanEndTimeShift: "5m"
+            tags:
+              - key: service.name
+                value: service
+            queries:
+              - name: Request rate
+                query: 'sum by (span_name) (rate(traces_spanmetrics_calls_total{$$__tags}[5m]))'
+              - name: Error rate
+                query: 'sum by (span_name) (rate(traces_spanmetrics_calls_total{$$__tags, status_code="STATUS_CODE_ERROR"}[5m]))'
+              - name: Latency p95
+                query: 'histogram_quantile(0.95, sum by (le) (rate(traces_spanmetrics_latency_bucket{$$__tags}[5m])))'
+
+      - name: Alertmanager
+        uid: alertmanager
+        type: alertmanager
+        access: proxy
+        url: http://alertmanager.observability.svc:9093
+        editable: false
+        jsonData:
+          implementation: prometheus
+          handleGrafanaManagedAlerts: false
+
+resources:
+  requests: { cpu: 200m, memory: 512Mi }
+  limits: { memory: 2Gi }

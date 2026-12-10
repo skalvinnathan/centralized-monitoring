@@ -1,0 +1,224 @@
+// Grafana Alloy on a Windows machine: host metrics, Alloy's own metrics, the Application and System event logs, and
+// OTLP from local apps, all pushed to the hub. Install steps: collectors/vm/README.md.
+// Copy to C:\Program Files\GrafanaLabs\Alloy\config.alloy.
+//
+// Environment (the service's Environment registry value, see README):
+//   HUB_URL    base URL of the hub, for example https://ingest.obs.example.com   (no trailing slash)
+//   HUB_TOKEN  this spoke's bearer token from bin/add-spoke.sh on the hub
+//   CLUSTER    spoke name, the `cluster` label (for example vm-fleet-eu). Shows as "unset" if missing.
+// Every metric and log line gets cluster=$CLUSTER and host=<hostname>; spans get the same as resource attributes.
+
+logging {
+  level  = "info"
+  format = "logfmt"
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Host metrics: the built-in Windows exporter. No allow-list; the collector list decides what is gathered.
+prometheus.exporter.windows "host" {
+  enabled_collectors = ["cpu", "logical_disk", "memory", "net", "os", "physical_disk", "service", "system", "time"]
+}
+
+discovery.relabel "host" {
+  targets = prometheus.exporter.windows.host.targets
+  rule {
+    target_label = "job"
+    replacement  = "integrations/windows-exporter"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = constants.hostname
+  }
+}
+
+prometheus.scrape "host" {
+  targets         = discovery.relabel.host.output
+  scrape_interval = "60s"
+  forward_to      = [prometheus.remote_write.hub.receiver]
+}
+
+// Alloy's own metrics: remote-write failures, dropped log lines, WAL size, component health.
+prometheus.exporter.self "alloy" { }
+
+discovery.relabel "alloy" {
+  targets = prometheus.exporter.self.alloy.targets
+  rule {
+    target_label = "job"
+    replacement  = "integrations/alloy"
+  }
+  rule {
+    target_label = "instance"
+    replacement  = constants.hostname
+  }
+}
+
+prometheus.scrape "alloy" {
+  targets         = discovery.relabel.alloy.output
+  scrape_interval = "60s"
+  forward_to      = [prometheus.remote_write.hub.receiver]
+}
+
+// Push to the hub (VictoriaMetrics via vmauth). The WAL keeps up to 8h of samples while the hub is unreachable;
+// requests are retried with backoff until they succeed.
+prometheus.remote_write "hub" {
+  endpoint {
+    url          = string.format("%s/api/v1/write", sys.env("HUB_URL"))
+    bearer_token = sys.env("HUB_TOKEN")
+
+    queue_config {
+      retry_on_http_429 = true
+      max_backoff       = "30s"
+      sample_age_limit  = "0s"
+    }
+  }
+
+  wal {
+    truncate_frequency = "2h"
+    min_keepalive_time = "5m"
+    max_keepalive_time = "8h"
+  }
+
+  external_labels = {
+    cluster = coalesce(sys.env("CLUSTER"), "unset"),
+    host    = constants.hostname,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Logs: Application and System event logs. Each component keeps its own bookmark in Alloy's data folder, so a
+// restart continues where it stopped. Entries are JSON; the event level becomes structured metadata `level`.
+// ---------------------------------------------------------------------------------------------------------------------
+loki.source.windowsevent "application" {
+  eventlog_name = "Application"
+  labels        = {job = "windows-eventlog", channel = "Application"}
+  forward_to    = [loki.process.eventlog.receiver]
+}
+
+loki.source.windowsevent "system" {
+  eventlog_name = "System"
+  labels        = {job = "windows-eventlog", channel = "System"}
+  forward_to    = [loki.process.eventlog.receiver]
+}
+
+loki.process "eventlog" {
+  stage.json {
+    expressions = {
+      level  = "levelText",
+      source = "source",
+    }
+  }
+
+  stage.structured_metadata {
+    values = {
+      level  = "",
+      source = "",
+    }
+  }
+
+  forward_to = [loki.write.hub.receiver]
+}
+
+// Push to the hub (Loki via vmauth). Each batch is retried for about an hour (backoff doubles up to 5m); while it
+// retries, reading pauses and the bookmark does not move, so events wait in the event log.
+loki.write "hub" {
+  endpoint {
+    url                 = string.format("%s/loki/api/v1/push", sys.env("HUB_URL"))
+    bearer_token        = sys.env("HUB_TOKEN")
+    retry_on_http_429   = true
+    min_backoff_period  = "500ms"
+    max_backoff_period  = "5m"
+    max_backoff_retries = 20
+  }
+
+  external_labels = {
+    cluster = coalesce(sys.env("CLUSTER"), "unset"),
+    host    = constants.hostname,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// OTLP from apps on this machine (localhost only, no auth):
+//   OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318  (HTTP)  or  http://127.0.0.1:4317  (gRPC)
+// Traces go to the hub's Tempo; OTLP metrics and logs join the metric and log pipelines above.
+// ---------------------------------------------------------------------------------------------------------------------
+otelcol.receiver.otlp "local" {
+  grpc {
+    endpoint = "127.0.0.1:4317"
+  }
+
+  http {
+    endpoint = "127.0.0.1:4318"
+  }
+
+  output {
+    metrics = [otelcol.processor.memory_limiter.local.input]
+    logs    = [otelcol.processor.memory_limiter.local.input]
+    traces  = [otelcol.processor.memory_limiter.local.input]
+  }
+}
+
+otelcol.processor.memory_limiter "local" {
+  check_interval = "1s"
+  limit          = "512MiB"
+  spike_limit    = "128MiB"
+
+  output {
+    metrics = [otelcol.processor.batch.local.input]
+    logs    = [otelcol.processor.batch.local.input]
+    traces  = [otelcol.processor.transform.labels.input]
+  }
+}
+
+// Add cluster and host to every span's resource, like the labels on metrics and logs.
+otelcol.processor.transform "labels" {
+  error_mode = "ignore"
+
+  trace_statements {
+    context    = "resource"
+    statements = [
+      string.format("set(attributes[\"cluster\"], \"%s\")", coalesce(sys.env("CLUSTER"), "unset")),
+      // Tempo builds the per-cluster label on span metrics from k8s.cluster.name (see hub/values/tempo.yaml).
+      string.format("set(attributes[\"k8s.cluster.name\"], \"%s\")", coalesce(sys.env("CLUSTER"), "unset")),
+      string.format("set(attributes[\"host\"], \"%s\")", constants.hostname),
+    ]
+  }
+
+  output {
+    traces = [otelcol.processor.batch.local.input]
+  }
+}
+
+otelcol.processor.batch "local" {
+  output {
+    metrics = [otelcol.exporter.prometheus.hub.input]
+    logs    = [otelcol.exporter.loki.hub.input]
+    traces  = [otelcol.exporter.otlphttp.hub.input]
+  }
+}
+
+otelcol.exporter.prometheus "hub" {
+  forward_to = [prometheus.remote_write.hub.receiver]
+}
+
+otelcol.exporter.loki "hub" {
+  forward_to = [loki.write.hub.receiver]
+}
+
+// OTLP over HTTP to the hub; the exporter appends /v1/traces. Failed batches are retried for 30 minutes, held in memory.
+otelcol.exporter.otlphttp "hub" {
+  client {
+    endpoint = string.format("%s/otlp", sys.env("HUB_URL"))
+    auth     = otelcol.auth.bearer.hub.handler
+  }
+
+  retry_on_failure {
+    max_elapsed_time = "30m"
+  }
+}
+
+otelcol.auth.bearer "hub" {
+  token = sys.env("HUB_TOKEN")
+}

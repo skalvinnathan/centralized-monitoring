@@ -1,0 +1,109 @@
+# Opt-in: uptime checks (HTTP status, TCP connect, TLS certificate expiry) run from this cluster.
+#   bin/spoke-install.sh <name> -f collectors/k8s/probes.yaml
+#
+# When to use: on one or more spokes. Each spoke that uses this file probes every target in the list, and its results
+# carry probe_location=<cluster name>, so running it on two clusters gives checks from two locations.
+# What it costs: one probe per target per minute from the alloy-metrics pod, and about 10 series per target.
+#
+# Add a check: add an entry to uptimeProbes.targets below. Fields:
+#   name     short unique name, becomes the `probe` label
+#   address  URL for http_2xx, host:port for tcp_connect and tls_connect
+#   module   http_2xx (default): HTTP(S) GET answers 2xx; also reports certificate expiry for https URLs
+#            tcp_connect: the port accepts a TCP connection
+#            tls_connect: TLS handshake on host:port succeeds; reports certificate expiry for non-HTTP services
+#
+# Metrics on the hub: probe_success (1 = up), probe_duration_seconds, probe_http_status_code,
+# probe_ssl_earliest_cert_expiry (Unix time). Labels: cluster, probe_location, probe, module, instance (the address).
+#
+# `uptimeProbes` is our own key, not a chart setting; the template in extraConfig below reads it.
+# The hub's own /health is always probed (name hub-health); its address comes from hub.yaml.
+uptimeProbes:
+  targets: []
+  # To add checks, replace the line above with a list like this one:
+  # targets:
+  #   - name: grafana
+  #     address: https://grafana.obs.example.com/api/health
+  #     module: http_2xx
+  #   - name: postgres-primary
+  #     address: db.internal.example.com:5432
+  #     module: tcp_connect
+  #   - name: ldap-cert
+  #     address: ldap.example.com:636
+  #     module: tls_connect
+
+collectors:
+  alloy-metrics:
+    # Runs on alloy-metrics. With clustering on, the targets are shared out between its replicas, so each target is
+    # probed once. Results go straight to the hub-metrics remote write (they skip metricProcessingRules).
+    extraConfig: |
+      // Uptime checks, from collectors/k8s/probes.yaml.
+      prometheus.exporter.blackbox "uptime" {
+        config = `
+      modules:
+        http_2xx:
+          prober: http
+          timeout: 10s
+          http:
+            preferred_ip_protocol: ip4
+            follow_redirects: true
+        tcp_connect:
+          prober: tcp
+          timeout: 5s
+          tcp:
+            preferred_ip_protocol: ip4
+        tls_connect:
+          prober: tcp
+          timeout: 5s
+          tcp:
+            preferred_ip_protocol: ip4
+            tls: true
+      `
+        target {
+          name    = "hub-health"
+          address = {{ index .Values.destinations "hub-metrics" "url" | replace "/api/v1/write" "/health" | quote }}
+          module  = "http_2xx"
+          labels  = {
+            "probe" = "hub-health",
+          }
+        }
+      {{- range .Values.uptimeProbes.targets }}
+        target {
+          name    = {{ .name | quote }}
+          address = {{ .address | quote }}
+          module  = {{ .module | default "http_2xx" | quote }}
+          labels  = {
+            "probe" = {{ .name | quote }},
+          }
+        }
+      {{- end }}
+      }
+
+      discovery.relabel "uptime" {
+        targets = prometheus.exporter.blackbox.uptime.targets
+        rule {
+          target_label = "job"
+          replacement  = "integrations/blackbox"
+        }
+        rule {
+          source_labels = ["__param_target"]
+          target_label  = "instance"
+        }
+        rule {
+          source_labels = ["__param_module"]
+          target_label  = "module"
+        }
+        rule {
+          target_label = "probe_location"
+          replacement  = {{ .Values.cluster.name | quote }}
+        }
+      }
+
+      prometheus.scrape "uptime" {
+        targets         = discovery.relabel.uptime.output
+        scrape_interval = "60s"
+        scrape_timeout  = "15s"
+        clustering {
+          enabled = true
+        }
+        forward_to = [prometheus.remote_write.hub_metrics.receiver]
+      }

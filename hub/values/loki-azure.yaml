@@ -1,0 +1,44 @@
+# Overlay: Loki chunks and index in Azure Blob Storage instead of the PVC.
+# Used by bin/hub-up.sh when LOKI_STORAGE=azure in hub/hub.env (applied after hub/values/loki.yaml).
+#
+# Before the first install:
+#   1. Create a storage account and a container named `loki-chunks` (change it below if you use another name).
+#   2. Create the credentials Secret (never in Git):
+#        kubectl -n observability create secret generic loki-azure-credentials \
+#          --from-literal=AZURE_STORAGE_ACCOUNT=<account name> --from-literal=AZURE_STORAGE_KEY=<account key>
+#      With AKS workload identity instead of a key: set useFederatedToken: true, drop accountKey, and annotate
+#      the Loki ServiceAccount (serviceAccount.annotations) with azure.workload.identity/client-id.
+# Switching an existing install from filesystem to Azure starts a new, empty log store; old logs stay on the PVC
+# until it is deleted. To keep reading them, add a second schema entry instead of replacing the first.
+loki:
+  storage:
+    type: azure
+    bucketNames:
+      chunks: loki-chunks
+      ruler: loki-chunks                     # unused (rules are read from the ConfigMap), but the chart requires it
+    azure:
+      accountName: ${AZURE_STORAGE_ACCOUNT}
+      accountKey: ${AZURE_STORAGE_KEY}
+      useManagedIdentity: false
+      useFederatedToken: false
+  schemaConfig:
+    configs:
+      - from: "2026-01-01"
+        store: tsdb
+        object_store: azure
+        schema: v13
+        index: { prefix: index_, period: 24h }
+  compactor:
+    working_directory: /var/loki/compactor
+    compaction_interval: 10m
+    retention_enabled: true
+    retention_delete_delay: 2h
+    delete_request_store: azure
+
+singleBinary:
+  # The chart already runs Loki with -config.expand-env=true, so ${AZURE_STORAGE_*} above are read from these env vars.
+  extraEnvFrom:
+    - secretRef:
+        name: loki-azure-credentials         # keys AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_KEY
+  persistence:
+    size: 50Gi                               # WAL and index cache only; overridden by LOKI_STORAGE_SIZE if set

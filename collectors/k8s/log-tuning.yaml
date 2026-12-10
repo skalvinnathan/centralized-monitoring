@@ -1,0 +1,68 @@
+# Opt-in: examples of pod log processing. Copy what you need into common.yaml (all clusters) or clusters/<name>.yaml
+# (one cluster), or use the whole file:
+#   bin/spoke-install.sh <name> -f collectors/k8s/log-tuning.yaml
+#
+# What it does, in order, after the container runtime prefix is removed:
+#   1. joins Java stack traces into one entry (only for pods with the example app label below, so inactive until edited)
+#   2. drops health-check and kube-probe access-log lines
+#   3. masks password=..., "password": "...", and Bearer tokens
+#   4. reads `level` from JSON lines and stores it as structured metadata (no new streams, searchable in Grafana)
+# What it costs: a little CPU on the alloy-logs DaemonSet. Steps 2 and 3 change what is stored; dropped lines are gone.
+# Dropped lines are counted in the Alloy metric loki_process_dropped_lines_total{reason="health_check"}.
+#
+# The value below replaces podLogsViaLoki.extraLogProcessingStages from common.yaml (strings are not merged).
+# Syntax: Alloy loki.process stages, https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/
+# Regexes are RE2 in backtick strings. The chart passes this through Helm's tpl, so do not write "{{".
+# For broader secret masking, the chart also has podLogsViaLoki.secretFilter (gitleaks rules).
+podLogsViaLoki:
+  extraLogProcessingStages: |
+    // 1. Java stack traces: a new entry starts with a date; "at ...", "Caused by" and "... 12 more" lines join it.
+    //    Change the selector to the pods that need it, for example {namespace="payments"}.
+    stage.match {
+      selector = `{app_kubernetes_io_name="example-java-app"}`
+      stage.multiline {
+        firstline     = `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}`
+        max_wait_time = "3s"
+        max_lines     = 500
+      }
+    }
+
+    // 2. Health checks and kube-probe requests in access logs.
+    stage.drop {
+      expression          = `kube-probe/|"?(GET|HEAD) /(healthz?|readyz|livez|ready|ping)[ ?"]`
+      drop_counter_reason = "health_check"
+    }
+
+    // 3. Mask secrets. Each capture group is replaced with the replace value.
+    stage.replace {
+      expression = `(?i)(?:password|passwd|pwd|secret)=([^\s&"']+)`
+      replace    = "****"
+    }
+    stage.replace {
+      expression = `(?i)"(?:password|passwd|secret)"\s*:\s*"([^"]*)"`
+      replace    = "****"
+    }
+    stage.replace {
+      expression = `(?i)bearer\s+([A-Za-z0-9\-._~+/]+=*)`
+      replace    = "****"
+    }
+
+    // 4. Level from JSON lines ({"level":"error",...} or {"severity":"ERROR",...}).
+    stage.match {
+      selector = `{namespace=~".+"} |~ "^\\s*\\{"`
+      stage.json {
+        expressions = {
+          level = "level || severity || lvl",
+        }
+      }
+      stage.structured_metadata {
+        values = {
+          level = "",
+        }
+      }
+    }
+
+  # Skip logs from whole namespaces. Example (uncomment to use):
+  # excludeNamespaces: [kube-node-lease, gatekeeper-system]
+  # Or collect only some namespaces:
+  # namespaces: [payments, orders]

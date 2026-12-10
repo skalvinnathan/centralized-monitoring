@@ -1,0 +1,4 @@
+# One file per cluster. The name is the spoke name from bin/add-spoke.sh on the hub: lowercase letters, digits and
+# `-`, at most 40 characters. It becomes the `cluster` label on everything this cluster sends.
+cluster:
+  name: example

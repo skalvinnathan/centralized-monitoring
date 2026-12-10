@@ -1,0 +1,91 @@
+groups:
+  - name: nodes
+    interval: 1m
+    rules:
+      - alert: NodeDiskUsageHigh
+        expr: |
+          100 * (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"}
+                   / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"}) > 85
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} is over 85% on {{ $labels.instance }} ({{ $labels.cluster }})"
+          description: "{{ $labels.mountpoint }} on {{ $labels.instance }} (cluster {{ $labels.cluster }}) is {{ $value | printf \"%.0f\" }}% full."
+          runbook: "docs/runbooks.md#nodediskusagehigh"
+
+      - alert: NodeDiskUsageHigh
+        expr: |
+          100 * (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"}
+                   / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"}) > 95
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} is over 95% on {{ $labels.instance }} ({{ $labels.cluster }})"
+          description: "{{ $labels.mountpoint }} on {{ $labels.instance }} (cluster {{ $labels.cluster }}) is {{ $value | printf \"%.0f\" }}% full."
+          runbook: "docs/runbooks.md#nodediskusagehigh"
+
+      - alert: NodeDiskFullIn24h
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"}[6h], 24 * 3600) < 0
+          and
+          node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"}
+            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs|fuse.*|nsfs|tracefs|autofs|devtmpfs", mountpoint!~"/var/lib/kubelet/.*|/run/.*|/var/lib/containerd/.*"} < 0.4
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} fills within 24h ({{ $labels.cluster }})"
+          description: "At the rate of the last 6 hours, {{ $labels.mountpoint }} on {{ $labels.instance }} (cluster {{ $labels.cluster }}) runs out of space within 24 hours."
+          runbook: "docs/runbooks.md#nodediskfullin24h"
+
+      - alert: NodeMemoryHigh
+        expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Memory over 90% on {{ $labels.instance }} ({{ $labels.cluster }})"
+          description: "{{ $labels.instance }} (cluster {{ $labels.cluster }}) has used {{ $value | printf \"%.0f\" }}% of its memory (MemAvailable basis) for 15 minutes."
+          runbook: "docs/runbooks.md#nodememoryhigh"
+
+      - alert: NodeMemoryHigh
+        expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 97
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Memory over 97% on {{ $labels.instance }} ({{ $labels.cluster }})"
+          description: "{{ $labels.instance }} (cluster {{ $labels.cluster }}) has used {{ $value | printf \"%.0f\" }}% of its memory. The kernel OOM killer is likely to act."
+          runbook: "docs/runbooks.md#nodememoryhigh"
+
+      - alert: NodeCPUHigh
+        expr: 100 * (1 - avg by (cluster, instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 90
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU over 90% on {{ $labels.instance }} ({{ $labels.cluster }})"
+          description: "{{ $labels.instance }} (cluster {{ $labels.cluster }}) has averaged {{ $value | printf \"%.0f\" }}% CPU for 30 minutes."
+          runbook: "docs/runbooks.md#nodecpuhigh"
+
+      - alert: NodeNotReady
+        expr: kube_node_status_condition{condition="Ready", status="true"} == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node {{ $labels.node }} is NotReady ({{ $labels.cluster }})"
+          description: "Kubernetes node {{ $labels.node }} in cluster {{ $labels.cluster }} has not reported Ready for 10 minutes. Pods on it are suppressed while this fires."
+          runbook: "docs/runbooks.md#nodenotready"
+
+      - alert: NodeExporterDown
+        expr: up{job=~".*(node[-_]exporter|windows[-_]exporter|unix).*"} == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "node-exporter is down on {{ $labels.instance }} ({{ $labels.cluster }})"
+          description: "The node-exporter target {{ $labels.instance }} (cluster {{ $labels.cluster }}, job {{ $labels.job }}) has been unscrapable for 10 minutes. Node alerts for it are blind."
+          runbook: "docs/runbooks.md#nodeexporterdown"

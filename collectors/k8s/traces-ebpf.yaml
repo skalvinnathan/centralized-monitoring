@@ -1,0 +1,40 @@
+# Opt-in: traces and request metrics for every HTTP / gRPC service in the cluster, with no code change (Grafana Beyla).
+#   bin/spoke-install.sh <name> -f collectors/k8s/traces-ebpf.yaml
+#
+# When to use: you want traces and rate / error / latency for services that are not instrumented with OpenTelemetry.
+# For deep traces (database calls, internal spans), use the OpenTelemetry SDK or agent instead; both can run together.
+#
+# What it costs:
+#   - A Beyla DaemonSet: one PRIVILEGED pod per Linux node (eBPF needs it). Check your pod security policy allows it.
+#   - About 100-300m CPU and 256-512Mi memory per node, more on busy nodes, plus one beyla-k8s-cache pod
+#     (metadata cache; requests 100m / 256Mi, limit 2Gi).
+#   - Node kernel 5.8+ with BTF to run at all; 5.17+ to link calls across services into one trace. On older kernels
+#     each service's spans arrive as separate traces. Check with: kubectl get nodes -o wide (KERNEL-VERSION column).
+#
+# What it sends:
+#   - Traces to the in-cluster OTLP receiver (alloy-receiver), then to hub-traces. Tempo on the hub makes the span
+#     metrics and the service graph from them, so Beyla's own span-metric and service-graph outputs stay off.
+#   - Beyla's request metrics (http_server_request_duration_seconds and friends), scraped by alloy-metrics.
+#   - Network flow metrics are off. To turn them on, add `network` to the features list and set network.enable: true
+#     (high series count: one series per pod pair).
+autoInstrumentation:
+  enabled: true
+  collector: alloy-metrics
+  beyla:
+    preset: application
+    deliverTracesToApplicationObservability: true
+    config:
+      data:
+        prometheus_export:
+          # Default in the chart: application, network, application_service_graph, application_span, application_host.
+          # Kept: application (request rate, errors, duration). Dropped: span metrics and service graph (made by Tempo),
+          # network (cost), application_host (a Grafana Cloud billing metric).
+          features:
+            - application
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi

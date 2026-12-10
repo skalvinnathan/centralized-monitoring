@@ -1,0 +1,54 @@
+# Blackbox probes from Alloy on each spoke. probe_location tells where a probe ran.
+groups:
+  - name: uptime
+    interval: 1m
+    rules:
+      - alert: UptimeCheckDown
+        # Down from 2+ locations, or from every location when only one location probes.
+        expr: |
+          count by (instance) (max by (instance, probe_location) (probe_success) == 0) >= 2
+          or
+          (
+            count by (instance) (max by (instance, probe_location) (probe_success) == 0)
+            == count by (instance) (max by (instance, probe_location) (probe_success))
+          )
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} is down"
+          description: "{{ $labels.instance }} fails its uptime check from {{ $value }} location(s), for 5 minutes."
+          runbook: "docs/runbooks.md#uptimecheckdown"
+
+      - alert: UptimeCheckFailingOneLocation
+        expr: |
+          count by (instance) (max by (instance, probe_location) (probe_success) == 0) == 1
+          and
+          count by (instance) (max by (instance, probe_location) (probe_success)) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} fails its uptime check from one location"
+          description: "{{ $labels.instance }} fails from one probe location while the others succeed, for 10 minutes. Likely a network path or DNS problem near that location, not an outage."
+          runbook: "docs/runbooks.md#uptimecheckfailingonelocation"
+
+      - alert: CertificateExpiringSoon
+        expr: (min by (instance) (probe_ssl_earliest_cert_expiry) - time()) / 86400 < 21
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Certificate for {{ $labels.instance }} expires in {{ $value | printf \"%.0f\" }} days"
+          description: "The TLS certificate served at {{ $labels.instance }} expires in {{ $value | printf \"%.1f\" }} days."
+          runbook: "docs/runbooks.md#certificateexpiringsoon"
+
+      - alert: CertificateExpiringSoon
+        expr: (min by (instance) (probe_ssl_earliest_cert_expiry) - time()) / 86400 < 7
+        for: 1h
+        labels:
+          severity: critical
+        annotations:
+          summary: "Certificate for {{ $labels.instance }} expires in {{ $value | printf \"%.0f\" }} days"
+          description: "The TLS certificate served at {{ $labels.instance }} expires in {{ $value | printf \"%.1f\" }} days (negative means already expired)."
+          runbook: "docs/runbooks.md#certificateexpiringsoon"

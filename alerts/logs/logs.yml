@@ -1,0 +1,34 @@
+# Evaluated by the Loki ruler. LogQL expressions in Prometheus rule-group format.
+groups:
+  - name: logs
+    interval: 1m
+    rules:
+      - alert: LogErrorSpike
+        # Error-line share per namespace above 20% and more than 1 error line/s. A ratio avoids firing on busy-but-healthy namespaces.
+        expr: >-
+          (
+            sum by (cluster, namespace) (rate({namespace=~".+"} |~ "(?i)\\b(error|exception|panic|fatal)\\b" [5m]))
+            /
+            sum by (cluster, namespace) (rate({namespace=~".+"} [5m]))
+          ) > 0.2
+          and
+          sum by (cluster, namespace) (rate({namespace=~".+"} |~ "(?i)\\b(error|exception|panic|fatal)\\b" [5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Error log spike in {{ $labels.namespace }} ({{ $labels.cluster }})"
+          description: "Over 20% of log lines in namespace {{ $labels.namespace }} (cluster {{ $labels.cluster }}) contain error, exception, panic or fatal, for 10 minutes. Current share: {{ $value | humanizePercentage }}."
+          runbook: "docs/runbooks.md#logerrorspike"
+
+  - name: logs-watchdog
+    interval: 30s
+    rules:
+      - alert: LogsWatchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Log alert path is alive (Loki ruler -> Alertmanager)"
+          description: "This alert always fires. If its own Healthchecks check stops getting pings, the Loki ruler or its link to Alertmanager is down."
+          runbook: "docs/runbooks.md#logswatchdog"

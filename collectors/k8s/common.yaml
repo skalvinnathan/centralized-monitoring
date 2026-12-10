@@ -1,0 +1,367 @@
+# Shared values for the grafana/k8s-monitoring Helm chart, version 4.6.3, on every Kubernetes spoke.
+#
+# Layered by bin/spoke-install.sh in this order (later files win):
+#   common.yaml -> hub.yaml (hub URLs) -> [platform-aks.yaml] -> clusters/<name>.yaml (cluster name) -> -f overlays
+#
+# The chart silently ignores misspelled keys. After any edit, render it and read the Alloy config:
+#   bin/spoke-install.sh <name> --dry-run --yes | less
+#
+# Contract: docs/interfaces.md. The token comes from Secret `hub-push` (keys `token` and `tenantId`) in
+# namespace `monitoring`. Every metric and log gets the label cluster=<cluster.name>.
+
+# Set in clusters/<name>.yaml. Becomes the `cluster` label on everything this spoke sends.
+cluster:
+  name: ""
+
+global:
+  # How often every scrape runs. 60s keeps series volume and hub disk low.
+  scrapeInterval: 60s
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Destinations: where data goes. The URLs are in hub.yaml (one place per installation). Auth is the same for all three:
+# a bearer token read from Secret `hub-push`. With `secret.create: false` the chart also reads key `tenantId` and sends
+# it as X-Scope-OrgID; the hub ignores it, but the key must exist.
+# ---------------------------------------------------------------------------------------------------------------------
+destinations:
+  # Metrics: Prometheus remote write to VictoriaMetrics, via vmauth.
+  hub-metrics:
+    type: prometheus
+    url: ""                     # set in hub.yaml
+    auth:
+      type: bearerToken
+      bearerTokenKey: token
+    secret:
+      create: false
+      name: hub-push
+      namespace: monitoring
+    clusterLabels: [cluster]    # add only `cluster` (the chart default also adds k8s_cluster_name)
+    # Drop or rewrite series here (Alloy `rule { }` blocks). They run before the WAL, so dropped series cost nothing.
+    # Example:
+    #   rule {
+    #     action        = "drop"
+    #     source_labels = ["__name__"]
+    #     regex         = "apiserver_request_duration_seconds_bucket|etcd_request_duration_seconds_bucket"
+    #   }
+    metricProcessingRulesBeforeWAL: true
+    metricProcessingRules: ""
+    # Write-ahead log: samples wait here while the hub is down. Data older than maxKeepaliveTime is discarded.
+    # The WAL lives on the emptyDir sized under collectors.alloy-metrics below.
+    writeAheadLog:
+      truncateFrequency: 2h
+      minKeepaliveTime: 5m
+      maxKeepaliveTime: 8h
+    queueConfig:
+      retryOnHttp429: true
+      maxBackoff: 30s           # back off gently while the hub is down; resets on the first success
+      sampleAgeLimit: 0s        # never drop old samples on purpose; VictoriaMetrics accepts them
+
+  # Logs: Loki push API, via vmauth.
+  hub-logs:
+    type: loki
+    url: ""                     # set in hub.yaml
+    auth:
+      type: bearerToken
+      bearerTokenKey: token
+    secret:
+      create: false
+      name: hub-push
+      namespace: monitoring
+    clusterLabels: [cluster]
+    # Each batch is retried for roughly an hour (backoff doubles up to 5m) before it is dropped.
+    maxBackoffPeriod: 5m
+    maxBackoffRetries: 20
+
+  # Traces: OTLP over HTTP to Tempo, via vmauth. Traces only; app metrics and logs from OTLP go to the two above.
+  # The exporter appends /v1/traces to this URL. gRPC is not used: vmauth does not proxy it.
+  hub-traces:
+    type: otlp
+    protocol: http
+    url: ""                     # set in hub.yaml
+    auth:
+      type: bearerToken
+      bearerTokenKey: token
+    secret:
+      create: false
+      name: hub-push
+      namespace: monitoring
+    metrics:
+      enabled: false
+    logs:
+      enabled: false
+    traces:
+      enabled: true
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Cluster metrics: kubelet, cAdvisor (container CPU / memory / network), kube-state-metrics (object state), and the
+# API server where reachable. kubelet, cAdvisor and kube-state-metrics scale with the number of pods, so each keeps the
+# chart's default allow-list plus the names that dashboards/ and alerts/ query (includeMetrics, regexes allowed).
+# A dashboard panel showing "No data" for a kube_* / container_* metric usually means: add its name here.
+# ---------------------------------------------------------------------------------------------------------------------
+clusterMetrics:
+  enabled: true
+  collector: alloy-metrics
+  kubelet:
+    metricsTuning:
+      useDefaultAllowList: true
+      includeMetrics:
+        - kubelet_volume_stats_.*            # PVC usage (alert PVCFilling)
+  kubeletResource:
+    metricsTuning:
+      useDefaultAllowList: true
+  cadvisor:
+    metricsTuning:
+      useDefaultAllowList: true
+      includeMetrics:
+        - machine_cpu_cores
+        - machine_memory_bytes
+        - container_cpu_cfs_periods_total
+        - container_cpu_cfs_throttled_periods_total
+        - container_cpu_cfs_throttled_seconds_total
+        - container_network_.*_bytes_total
+        - container_network_.*_packets_total
+        - container_network_.*_packets_dropped_total
+        - container_network_.*_errors_total
+  kube-state-metrics:
+    metricsTuning:
+      useDefaultAllowList: true
+      includeMetrics:
+        - kube_node_info
+        - kube_node_status_condition
+        - kube_namespace_.*
+        - kube_pod_info
+        - kube_pod_status_phase
+        - kube_pod_status_reason
+        - kube_pod_status_qos_class
+        - kube_pod_status_scheduled
+        - kube_pod_resource_request           # only present if something exports it (kube-scheduler); harmless
+        - kube_pod_resource_limit
+        - kube_pod_container_info
+        - kube_pod_container_resource_requests
+        - kube_pod_container_resource_limits
+        - kube_pod_container_status_.*        # running, ready, waiting(_reason), terminated, last_terminated_*, restarts
+        - kube_deployment_labels
+        - kube_deployment_spec_replicas
+        - kube_deployment_status_replicas_available
+        - kube_deployment_status_replicas_unavailable
+        - kube_statefulset_.*
+        - kube_daemonset_.*
+        - kube_job_.*
+        - kube_horizontalpodautoscaler_.*
+        - kube_persistentvolumeclaim_info
+        - kube_service_info
+        - kube_endpoint_info
+        - kube_ingress_info
+        - kube_secret_info
+        - kube_configmap_info
+        - kube_networkpolicy_labels
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Host metrics: everything Node Exporter reports on every Linux node (CPU, memory, disk, filesystem, network, load,
+# conntrack, time sync, pressure, ...), so the "Node Exporter Full" dashboard (grafana.com 1860) works on cluster nodes.
+# No allow-list here: the cost is per node, not per pod, so it is bounded. Estimate 1,500-3,000 series per node with
+# the default Node Exporter collectors (more on nodes with many disks or CPUs). Pod veth / CNI interfaces are dropped
+# below, otherwise each pod would add about 20 node_network_* series.
+# To cut it back, set useDefaultAllowList: true and list extra names under includeMetrics.
+# Windows nodes are off; turn on windowsHosts and telemetryServices.windows-exporter if a cluster has them.
+# ---------------------------------------------------------------------------------------------------------------------
+hostMetrics:
+  enabled: true
+  collector: alloy-metrics
+  linuxHosts:
+    enabled: true
+    metricsTuning:
+      useDefaultAllowList: false
+      useIntegrationAllowList: false
+    extraMetricProcessingRules: |
+      rule {
+        source_labels = ["__name__", "device"]
+        separator     = "@"
+        regex         = "node_network_.*@(veth|cali|cilium|lxc|azv|flannel|cni|vxlan|tunl|genev|kube-ipvs|docker).*"
+        action        = "drop"
+      }
+  windowsHosts:
+    enabled: false
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Cluster events: Kubernetes events (scheduling failures, OOM kills, image pull errors) as log lines in Loki.
+# Runs in one Alloy replica so each event is sent once.
+# ---------------------------------------------------------------------------------------------------------------------
+clusterEvents:
+  enabled: true
+  collector: alloy-singleton
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Pod logs: every container's stdout/stderr, read from /var/log/pods on each node by a DaemonSet.
+# Labels: cluster, namespace, pod, container, job, app_kubernetes_io_name. Only new lines after install are sent.
+# Parse, redact or drop lines: extraLogProcessingStages (examples in log-tuning.yaml).
+# Skip namespaces: excludeNamespaces. Only some namespaces: namespaces.
+# ---------------------------------------------------------------------------------------------------------------------
+podLogsViaLoki:
+  enabled: true
+  collector: alloy-logs
+  namespaces: []
+  excludeNamespaces: []
+  extraLogProcessingStages: ""
+
+# ---------------------------------------------------------------------------------------------------------------------
+# App metrics by annotation. Annotate a pod or service:
+#   k8s.grafana.com/scrape: "true"
+#   k8s.grafana.com/metrics.portNumber: "8080"     (or metrics.portName; metrics.path defaults to /metrics)
+# ---------------------------------------------------------------------------------------------------------------------
+annotationAutodiscovery:
+  enabled: true
+  collector: alloy-metrics
+
+# ---------------------------------------------------------------------------------------------------------------------
+# ServiceMonitor / PodMonitor / Probe objects. OFF: it needs the Prometheus Operator CRDs, which a plain cluster does not
+# have, and without them the Alloy components stay unhealthy. Turn it on in clusters/<name>.yaml for a cluster that
+# already has the CRDs (for example from kube-prometheus-stack or the prometheus-operator-crds chart):
+#   prometheusOperatorObjects: {enabled: true, collector: alloy-metrics}
+# ---------------------------------------------------------------------------------------------------------------------
+prometheusOperatorObjects:
+  enabled: false
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Application telemetry over OTLP. Apps in this cluster send to the in-cluster service, no auth:
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://k8s-monitoring-alloy-receiver.monitoring.svc:4318   (HTTP)
+#                               http://k8s-monitoring-alloy-receiver.monitoring.svc:4317   (gRPC)
+# Traces go to hub-traces, OTLP metrics to hub-metrics, OTLP logs to hub-logs.
+# Request rate / error / latency metrics are made on the hub by Tempo's metrics-generator, so the spoke makes none:
+# the span-metrics connector stays off, and the Grafana Cloud host-info connector is off.
+# ---------------------------------------------------------------------------------------------------------------------
+applicationObservability:
+  enabled: true
+  collector: alloy-receiver
+  receivers:
+    otlp:
+      grpc:
+        enabled: true
+        port: 4317
+      http:
+        enabled: true
+        port: 4318
+  processors:
+    memoryLimiter:
+      enabled: true
+  connectors:
+    grafanaCloudMetrics:
+      enabled: false
+    spanMetrics:
+      enabled: false
+    spanLogs:
+      enabled: false
+
+# Beyla (eBPF traces with no code change) is opt-in: see traces-ebpf.yaml.
+autoInstrumentation:
+  enabled: false
+
+# Alloy's own health metrics (remote-write failures, dropped log lines, WAL size), from every collector.
+integrations:
+  collector: alloy-metrics
+  alloy:
+    instances:
+      - name: alloy
+        labelSelectors:
+          app.kubernetes.io/name: [alloy-metrics, alloy-logs, alloy-singleton, alloy-receiver]
+
+# One metric describing this chart's version and features. It goes only to hub-metrics; nothing is sent to Grafana Labs.
+selfReporting:
+  enabled: true
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Collectors (Alloy instances). Resource numbers are starting points for clusters up to about 50 nodes.
+# ---------------------------------------------------------------------------------------------------------------------
+collectors:
+  # Scrapes all metrics. StatefulSet with clustering: raise replicas to share the scrape load on big clusters.
+  alloy-metrics:
+    presets: [clustered, statefulset]
+    alloy:
+      storagePath: /var/lib/alloy
+      mounts:
+        extra:
+          - name: alloy-wal
+            mountPath: /var/lib/alloy
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: "2"
+          memory: 2Gi
+    controller:
+      replicas: 1
+      volumes:
+        extra:
+          # WAL on node disk, no PersistentVolume. Survives container restarts, not pod rescheduling.
+          # 4Gi holds several hours of a mid-size cluster's metrics; the pod is evicted if it grows past this.
+          - name: alloy-wal
+            emptyDir:
+              sizeLimit: 4Gi
+
+  # Reads pod logs on every node. Keeps its file positions on the node so a restart neither skips nor repeats lines.
+  alloy-logs:
+    presets: [filesystem-log-reader, daemonset, host-storage]
+    alloy:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+
+  # Kubernetes events. Exactly one replica.
+  alloy-singleton:
+    presets: [singleton]
+    alloy:
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+
+  # OTLP receiver for apps (and for Beyla when traces-ebpf.yaml is used).
+  alloy-receiver:
+    presets: [deployment]
+    alloy:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: "1"
+          memory: 1Gi
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Services the chart deploys for metrics: kube-state-metrics (one pod) and Node Exporter (one pod per Linux node).
+# ---------------------------------------------------------------------------------------------------------------------
+telemetryServices:
+  kube-state-metrics:
+    deploy: true
+    resources:
+      requests:
+        cpu: 20m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 256Mi
+  node-exporter:
+    deploy: true
+    resources:
+      requests:
+        cpu: 20m
+        memory: 32Mi
+      limits:
+        cpu: 200m
+        memory: 64Mi
+
+alloy-operator:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

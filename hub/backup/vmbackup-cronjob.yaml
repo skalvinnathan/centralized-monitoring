@@ -1,0 +1,68 @@
+# Nightly incremental backup of VictoriaMetrics to Azure Blob Storage with vmbackup. OFF by default (suspend: true).
+# Not applied by bin/hub-up.sh. To turn it on:
+#   1. Create a storage account and a container named vm-backups (or change -dst below).
+#   2. kubectl -n observability create secret generic vmbackup-azure \
+#        --from-literal=AZURE_STORAGE_ACCOUNT_NAME=<account> --from-literal=AZURE_STORAGE_ACCOUNT_KEY=<key>
+#   3. kubectl apply -f hub/backup/vmbackup-cronjob.yaml
+#      kubectl -n observability patch cronjob vmbackup -p '{"spec":{"suspend":false}}'
+#   4. Test once now: kubectl -n observability create job vmbackup-manual --from=cronjob/vmbackup
+#
+# How it works: vmbackup asks VictoriaMetrics for a snapshot, uploads only the parts that changed since the last run
+# to azblob://vm-backups/latest, then deletes the snapshot. It mounts the VictoriaMetrics data PVC read-only, so it
+# must run on the same node as the victoriametrics-0 pod (ReadWriteOnce volume): see the podAffinity below.
+# Restore: see hub/README.md (vmrestore, with VictoriaMetrics stopped).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: vmbackup
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: vmbackup
+    app.kubernetes.io/part-of: hub
+spec:
+  suspend: true
+  schedule: "30 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 14400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: vmbackup
+        spec:
+          restartPolicy: OnFailure
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/instance: victoriametrics
+          containers:
+            - name: vmbackup
+              image: victoriametrics/vmbackup:v1.158.0
+              args:
+                - -storageDataPath=/storage
+                - -snapshot.createURL=http://victoriametrics.observability.svc:8428/snapshot/create
+                - -snapshot.deleteURL=http://victoriametrics.observability.svc:8428/snapshot/delete
+                - -dst=azblob://vm-backups/latest
+                - -loggerFormat=json
+              envFrom:
+                - secretRef:
+                    name: vmbackup-azure     # AZURE_STORAGE_ACCOUNT_NAME, AZURE_STORAGE_ACCOUNT_KEY
+              volumeMounts:
+                - name: data
+                  mountPath: /storage
+                  readOnly: true
+              resources:
+                requests: { cpu: 200m, memory: 256Mi }
+                limits: { memory: 1Gi }
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: server-volume-victoriametrics-0   # the VictoriaMetrics StatefulSet's PVC
+                readOnly: true

@@ -1,0 +1,60 @@
+# Tempo, single binary (monolithic). Tempo 3 needs no Kafka in this mode.
+# Chart tempo 3.2.1 (app 3.1.1) from https://grafana-community.github.io/helm-charts, release `tempo`, namespace `observability`.
+# bin/hub-up.sh adds the PVC size and StorageClass from hub/hub.env.
+fullnameOverride: tempo                      # Service tempo.observability.svc: 3200 query, 4318 OTLP HTTP, 4317 OTLP gRPC
+
+tempo:
+  reportingEnabled: false
+  streamOverHttpEnabled: true
+  retention: 168h                            # 7 days; rendered into backend_scheduler / backend_worker block_retention
+  # OTLP from spokes arrives over HTTP through vmauth (/otlp/v1/traces -> :4318/v1/traces).
+  # gRPC (:4317) is for senders inside the hub cluster only. The chart's Jaeger receivers stay (internal only).
+  receivers:
+    otlp:
+      protocols:
+        grpc: { endpoint: "0.0.0.0:4317" }
+        http: { endpoint: "0.0.0.0:4318" }
+  # Request rate, errors and latency per service (traces_spanmetrics_*) and the service graph
+  # (traces_service_graph_*), written to VictoriaMetrics. VictoriaMetrics stores no exemplars, so none are sent.
+  metricsGenerator:
+    enabled: true
+    registry:
+      external_labels:
+        source: tempo
+    storage:
+      path: /var/tempo/generator/wal
+      remote_write:
+        - url: http://victoriametrics.observability.svc:8428/api/v1/write
+          send_exemplars: false
+  overrides:
+    defaults:
+      metrics_generator:
+        processors: [service-graphs, span-metrics]
+        generate_native_histograms: classic  # VictoriaMetrics reads classic buckets (Tempo 3.1 key, values classic|native|both)
+        max_active_series: 200000            # cardinality cap for generated series
+        processor:
+          span_metrics:
+            # From the span's k8s.cluster.name resource attribute (set by the k8s-monitoring chart). Tempo replaces
+            # the dots, so the label is `k8s_cluster_name` (used by dashboards/Services); the mapping adds the same
+            # value as a plain `cluster` label (used by alerts/metrics/services.yml).
+            dimensions: [k8s.cluster.name]
+            dimension_mappings:
+              - name: cluster
+                source_labels: [k8s.cluster.name]
+          service_graphs:
+            # Service graphs take resource attributes as dimensions but have no dimension_mappings:
+            # the label is `k8s_cluster_name` only (no client_/server_ prefix).
+            dimensions: [k8s.cluster.name]
+            enable_client_server_prefix: false
+  storage:
+    trace:
+      backend: local
+      local: { path: /var/tempo/traces }
+      wal: { path: /var/tempo/wal }
+  resources:
+    requests: { cpu: "1", memory: 4Gi }
+    limits: { memory: 8Gi }
+
+persistence:
+  enabled: true
+  size: 100Gi                                # overridden by TEMPO_STORAGE_SIZE in hub/hub.env
