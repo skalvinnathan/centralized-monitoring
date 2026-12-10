@@ -82,7 +82,3 @@ This runs every offline check: shell syntax, dashboards, alert rules, and a full
 All open source. Versions are pinned in `bin/hub-lib.sh` and `bin/spoke-install.sh`, and listed in [docs/interfaces.md](docs/interfaces.md#versions-pinned-checked-2026-12-09).
 
 Grafana Alloy, VictoriaMetrics, vmauth, vmalert, Alertmanager, Loki, Tempo, Grafana.
-
-## License
-
-Copyright Symphony AI. All rights reserved.
