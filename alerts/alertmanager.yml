@@ -1,0 +1,128 @@
+# Alertmanager routing. Checked against Alertmanager 0.35 config docs (see README).
+# Secrets are files under /etc/alertmanager/secrets/. Nothing secret lives in this repo.
+#
+# Files expected there:
+#   deadman_url        Healthchecks ping URL for the metric path (Watchdog)
+#   deadman_logs_url   Healthchecks ping URL for the log path (LogsWatchdog)
+#   ntfy_url           full ntfy URL, for example https://ntfy.example.com/oncall?template=alertmanager&priority=urgent
+#   teams_critical_url Teams workflow webhook URL for the on-call channel
+#   teams_chat_url     Teams workflow webhook URL for the team channel
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: "blackhole"            # anything not matched below goes nowhere
+  group_by: [cluster, alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Dead-man's switch: metric path and log path each ping their own Healthchecks check.
+    - matchers: [alertname="Watchdog"]
+      receiver: deadman
+      group_by: [alertname]
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+    - matchers: [alertname="LogsWatchdog"]
+      receiver: deadman-logs
+      group_by: [alertname]
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+
+    # Critical: any hour.
+    - matchers: [severity="critical"]
+      receiver: oncall
+      group_wait: 30s
+      repeat_interval: 2h
+
+    # Warning: business hours only. Alerts raised overnight are sent when the window opens.
+    - matchers: [severity="warning"]
+      receiver: team-chat
+      active_time_intervals: [business-hours]
+      repeat_interval: 8h
+
+    # Info: nowhere by default. Visible in Grafana. Point it at a receiver here if wanted.
+    - matchers: [severity="info"]
+      receiver: blackhole
+
+    # Example: mute a noisy cluster during a planned window. Uncomment and edit the interval.
+    # - matchers: [cluster="example"]
+    #   receiver: blackhole
+    #   active_time_intervals: [maintenance]
+
+receivers:
+  - name: blackhole
+
+  - name: deadman
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/deadman_url
+        send_resolved: false
+
+  - name: deadman-logs
+    webhook_configs:
+      - url_file: /etc/alertmanager/secrets/deadman_logs_url
+        send_resolved: false
+
+  - name: oncall
+    webhook_configs:
+      # ntfy: the URL file holds the whole URL, including ?template=alertmanager.
+      - url_file: /etc/alertmanager/secrets/ntfy_url
+        send_resolved: true
+    msteamsv2_configs:
+      - webhook_url_file: /etc/alertmanager/secrets/teams_critical_url
+        send_resolved: true
+
+  - name: team-chat
+    msteamsv2_configs:
+      - webhook_url_file: /etc/alertmanager/secrets/teams_chat_url
+        send_resolved: true
+    # Slack alternative (replace the block above):
+    # slack_configs:
+    #   - api_url_file: /etc/alertmanager/secrets/slack_url
+    #     channel: "#alerts"
+    #     send_resolved: true
+    #     title: '{{ .CommonLabels.alertname }} ({{ .CommonLabels.cluster }})'
+    #     text: '{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}'
+
+inhibit_rules:
+  # A critical alert hides the warning with the same name for the same cluster, namespace and instance.
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [alertname, cluster, namespace, instance]
+
+  # A deployment with zero replicas makes the "below replica count" warning redundant.
+  - source_matchers: [alertname="DeploymentUnavailable"]
+    target_matchers: [alertname="DeploymentReplicasMismatch"]
+    equal: [cluster, namespace, deployment]
+
+  # A silent spoke hides everything else from that cluster (all of it is blind or stale).
+  - source_matchers: [alertname="SpokeSilent"]
+    target_matchers: [alertname!="SpokeSilent"]
+    equal: [cluster]
+
+  # A NotReady node hides pod alerts for pods on that node. Pod alerts carry the `node` label via kube_pod_info.
+  - source_matchers: [alertname="NodeNotReady"]
+    target_matchers: [alertname=~"PodCrashLooping|PodNotReady"]
+    equal: [cluster, node]
+
+time_intervals:
+  - name: business-hours
+    time_intervals:
+      - weekdays: ["monday:friday"]
+        times:
+          - start_time: "08:00"
+            end_time: "18:00"
+        location: "Asia/Kolkata"      # <-- change your time zone here (IANA name)
+
+  # Example only. Edit the dates, then use it in a route above.
+  - name: maintenance
+    time_intervals:
+      - days_of_month: ["15"]
+        months: ["december"]
+        times:
+          - start_time: "22:00"
+            end_time: "23:59"
+        location: "Asia/Kolkata"

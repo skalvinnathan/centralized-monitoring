@@ -1,0 +1,13 @@
+# The hub's ingest address, for every Kubernetes spoke. This is the only file that names it.
+#
+# Set it once per installation: replace ingest.obs.example.com with INGEST_HOST from hub/hub.env.
+# bin/spoke-install.sh refuses to install while the example host is still here (--dry-run is allowed).
+#
+# Paths are fixed by docs/interfaces.md. The OTLP exporter appends /v1/traces to the hub-traces URL.
+destinations:
+  hub-metrics:
+    url: https://ingest.obs.example.com/api/v1/write
+  hub-logs:
+    url: https://ingest.obs.example.com/loki/api/v1/push
+  hub-traces:
+    url: https://ingest.obs.example.com/otlp

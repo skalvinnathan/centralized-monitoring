@@ -1,0 +1,42 @@
+# vmauth: the only ingest entry point from outside. One bearer token per spoke.
+# Chart victoria-metrics-auth 0.48.0 (app v1.158.0), release `vmauth`, namespace `observability`.
+#
+# The routing config (`configRaw`) is NOT written here. bin/hub-up.sh renders it from hub/spokes.txt with
+# bin/hub-vmauth-config.sh and passes it with --set-file. Tokens are `%{TOKEN_<NAME>}` placeholders, filled
+# by vmauth from Secret `vmauth-tokens` (mounted as environment variables below). No token is ever in a file.
+#
+# Ingress host, class, TLS secret and ClusterIssuer come from hub/hub.env (bin/hub-up.sh adds them).
+fullnameOverride: vmauth                     # Service vmauth.observability.svc:8427
+replicaCount: 2
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+extraArgs:
+  envflag.enable: true
+  envflag.prefix: VM_
+  loggerFormat: json
+  configCheckInterval: 30s                   # re-read auth.yml when the Secret changes
+  maxConcurrentRequests: "1000"
+  maxConcurrentPerUserRequests: "100"
+  logInvalidAuthTokens: "true"               # failed tokens are logged (truncated), useful for spoke debugging
+  maxRequestBodySizeToRetry: 1MiB
+envFrom:
+  - secretRef:
+      name: vmauth-tokens                    # keys TOKEN_<NAME>, one per line of hub/spokes.txt
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: vmauth
+resources:
+  requests: { cpu: 200m, memory: 256Mi }
+  limits: { memory: 1Gi }
+ingress:
+  enabled: true
+  pathType: Prefix
+  # Auth is done by vmauth itself, so no controller-specific annotations are needed.
+  # Large remote-write batches: raise the body size limit if your controller has one (Traefik has none by default).

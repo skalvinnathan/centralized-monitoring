@@ -1,0 +1,119 @@
+# Hub self-monitoring. Hub components are scraped with cluster="hub".
+groups:
+  # Recording rule behind SpokeSilent. See alerts/README.md ("Spoke silent").
+  # It remembers the last time each cluster sent `up`, and keeps remembering after the series goes stale.
+  - name: hub-spoke-recording
+    interval: 1m
+    rules:
+      - record: cluster:spoke_last_seen:timestamp_seconds
+        expr: |
+          max by (cluster) (timestamp(up))
+          or
+          max by (cluster) (last_over_time(cluster:spoke_last_seen:timestamp_seconds[7d]))
+
+  - name: hub
+    interval: 1m
+    rules:
+      - alert: SpokeSilent
+        # Older than 10 min and newer than 14 days: a decommissioned cluster stops alerting by itself after 14 days.
+        expr: |
+          (time() - cluster:spoke_last_seen:timestamp_seconds) > 600
+          and
+          (time() - cluster:spoke_last_seen:timestamp_seconds) < 14 * 86400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cluster {{ $labels.cluster }} has stopped sending metrics"
+          description: "No `up` sample from cluster {{ $labels.cluster }} for {{ $value | humanizeDuration }}. The collector, the network path, vmauth or the cluster itself may be down. All other alerts for this cluster are suppressed."
+          runbook: "docs/runbooks.md#spokesilent"
+
+      - alert: HubIngestStopped
+        expr: |
+          sum(rate(vm_rows_inserted_total[10m])) == 0
+          or
+          absent(vm_rows_inserted_total)
+        for: 10m
+        labels:
+          severity: critical
+          cluster: hub
+        annotations:
+          summary: "VictoriaMetrics on the hub is not ingesting samples"
+          description: "No rows inserted into VictoriaMetrics for 10 minutes (or the metric is missing). Every spoke may be affected."
+          runbook: "docs/runbooks.md#hubingeststopped"
+
+      - alert: HubDiskFillingSoon
+        expr: predict_linear(vm_free_disk_space_bytes{cluster="hub"}[6h], 24 * 3600) < 0
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Hub disk for VictoriaMetrics will be full within 24h ({{ $labels.instance }})"
+          description: "At the current rate, free space at {{ $labels.path }} on {{ $labels.instance }} runs out within 24 hours."
+          runbook: "docs/runbooks.md#hubdiskfillingsoon"
+
+      - alert: HubDiskFilling
+        expr: predict_linear(vm_free_disk_space_bytes{cluster="hub"}[1d], 7 * 86400) < 0
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Hub disk for VictoriaMetrics will be full within 7 days ({{ $labels.instance }})"
+          description: "At the current rate, free space at {{ $labels.path }} on {{ $labels.instance }} runs out within 7 days. Plan more disk or shorter retention."
+          runbook: "docs/runbooks.md#hubdiskfilling"
+
+      - alert: AlloyDown
+        expr: up{job=~".*alloy.*"} == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Alloy is down on {{ $labels.cluster }} ({{ $labels.instance }})"
+          description: "The Alloy self-metrics target {{ $labels.instance }} in cluster {{ $labels.cluster }} (job {{ $labels.job }}) has not been scrapable for 10 minutes. Collection from that Alloy is likely stopped."
+          runbook: "docs/runbooks.md#alloydown"
+
+      - alert: LokiIngestStopped
+        expr: |
+          sum by (cluster) (rate(loki_distributor_bytes_received_total{cluster="hub"}[10m])) == 0
+          or
+          absent(loki_distributor_bytes_received_total{cluster="hub"})
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Loki on the hub is not receiving logs"
+          description: "Loki distributor received no bytes for 10 minutes (or its metric is missing). Logs from every spoke are not being stored."
+          runbook: "docs/runbooks.md#lokiingeststopped"
+
+      - alert: RuleEvaluationFailing
+        expr: |
+          sum by (cluster, group) (increase(vmalert_alerting_rules_errors_total[15m])) > 0
+          or
+          sum by (cluster, group) (increase(vmalert_recording_rules_errors_total[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "vmalert rule group {{ $labels.group }} is failing to evaluate"
+          description: "Rules in group {{ $labels.group }} (cluster {{ $labels.cluster }}) returned errors for 15 minutes. Alerts in that group may be silently not firing."
+          runbook: "docs/runbooks.md#ruleevaluationfailing"
+
+      - alert: AlertSendFailing
+        expr: sum by (cluster, addr) (increase(vmalert_alerts_send_errors_total[15m])) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "vmalert cannot send alerts to Alertmanager ({{ $labels.addr }})"
+          description: "vmalert failed to deliver alerts to {{ $labels.addr }} for 10 minutes. No alert from metric rules will reach anyone."
+          runbook: "docs/runbooks.md#alertsendfailing"
+
+      - alert: AlertmanagerNotificationsFailing
+        expr: sum by (cluster, integration) (rate(alertmanager_notifications_failed_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alertmanager cannot deliver {{ $labels.integration }} notifications"
+          description: "Notifications through the {{ $labels.integration }} integration have been failing for 10 minutes (cluster {{ $labels.cluster }}). Check the secret files and the receiver endpoint."
+          runbook: "docs/runbooks.md#alertmanagernotificationsfailing"

@@ -1,0 +1,51 @@
+# HTTP RED from Tempo span metrics (traces_spanmetrics_*). No ingress-controller metrics are used.
+groups:
+  - name: services
+    interval: 1m
+    rules:
+      - alert: ServiceHighErrorRatio
+        expr: |
+          (
+            sum by (cluster, service) (rate(traces_spanmetrics_calls_total{status_code="STATUS_CODE_ERROR"}[5m]))
+            /
+            sum by (cluster, service) (rate(traces_spanmetrics_calls_total[5m]))
+          ) > 0.05
+          and
+          sum by (cluster, service) (rate(traces_spanmetrics_calls_total[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Service {{ $labels.service }} error ratio {{ $value | humanizePercentage }} ({{ $labels.cluster }})"
+          description: "More than 5% of spans from {{ $labels.service }} (cluster {{ $labels.cluster }}) ended in error for 10 minutes. Ignored below 0.2 requests per second."
+          runbook: "docs/runbooks.md#servicehigherrorratio"
+
+      - alert: ServiceHighErrorRatio
+        expr: |
+          (
+            sum by (cluster, service) (rate(traces_spanmetrics_calls_total{status_code="STATUS_CODE_ERROR"}[5m]))
+            /
+            sum by (cluster, service) (rate(traces_spanmetrics_calls_total[5m]))
+          ) > 0.25
+          and
+          sum by (cluster, service) (rate(traces_spanmetrics_calls_total[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.service }} error ratio {{ $value | humanizePercentage }} ({{ $labels.cluster }})"
+          description: "More than 25% of spans from {{ $labels.service }} (cluster {{ $labels.cluster }}) ended in error for 10 minutes."
+          runbook: "docs/runbooks.md#servicehigherrorratio"
+
+      - alert: ServiceHighLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (cluster, service, le) (rate(traces_spanmetrics_latency_bucket[5m]))) > 2
+          and on (cluster, service)
+          sum by (cluster, service) (rate(traces_spanmetrics_calls_total[5m])) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Service {{ $labels.service }} p95 latency {{ $value | humanizeDuration }} ({{ $labels.cluster }})"
+          description: "The 95th percentile span duration of {{ $labels.service }} (cluster {{ $labels.cluster }}) has been over 2 seconds for 15 minutes. Tune the threshold per service if 2s is normal for it."
+          runbook: "docs/runbooks.md#servicehighlatencyp95"

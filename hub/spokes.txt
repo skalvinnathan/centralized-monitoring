@@ -1,0 +1,3 @@
+# One spoke name per line: lowercase letters, digits and '-', at most 40 characters (docs/interfaces.md).
+# The name is the spoke's vmauth user and its `cluster` label. Add lines with bin/add-spoke.sh, not by hand.
+# Removing a line and running bin/hub-up.sh --only vmauth revokes that spoke.

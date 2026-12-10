@@ -1,0 +1,3 @@
+# Per-installation settings and generated output (never commit tokens or local settings)
+hub/hub.env
+.render/
